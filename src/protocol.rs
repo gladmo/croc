@@ -35,10 +35,16 @@ pub async fn read_msg<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>
 }
 
 /// Write `data` as a length-prefixed message to `writer`.
+///
+/// The 4-byte big-endian length prefix and the payload are written in a single
+/// call to minimise the number of syscalls for small messages.
 pub async fn write_msg<W: AsyncWriteExt + Unpin>(writer: &mut W, data: &[u8]) -> Result<()> {
     let len = u32::try_from(data.len()).map_err(|_| anyhow::anyhow!("message too large"))?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(data).await?;
+    // Combine length prefix and payload into one buffer to reduce syscalls.
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+    writer.write_all(&buf).await?;
     writer.flush().await?;
     Ok(())
 }

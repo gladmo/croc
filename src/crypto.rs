@@ -20,6 +20,7 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use tokio::io::AsyncReadExt;
 
 // SPAKE2 identity strings
 const ID_SENDER: &[u8] = b"croc-sender";
@@ -27,6 +28,9 @@ const ID_RECEIVER: &[u8] = b"croc-receiver";
 
 // HKDF info string
 const HKDF_INFO: &[u8] = b"croc file transfer v1";
+
+// Read buffer size for streaming SHA-256 computation.
+const HASH_BUF: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // SPAKE2
@@ -54,7 +58,10 @@ pub fn spake_sender_start(password: &str) -> (SenderSpake, Vec<u8>) {
 impl SenderSpake {
     /// Finish SPAKE2 given the receiver's message and derive the session key.
     pub fn finish(self, peer_msg: &[u8]) -> Result<[u8; 32]> {
-        let key_material = self.0.finish(peer_msg).map_err(|_| anyhow::anyhow!("SPAKE2 key exchange failed"))?;
+        let key_material = self
+            .0
+            .finish(peer_msg)
+            .map_err(|_| anyhow::anyhow!("SPAKE2 key exchange failed"))?;
         derive_key(&key_material)
     }
 }
@@ -75,7 +82,10 @@ pub fn spake_receiver_start(password: &str) -> (ReceiverSpake, Vec<u8>) {
 impl ReceiverSpake {
     /// Finish SPAKE2 given the sender's message and derive the session key.
     pub fn finish(self, peer_msg: &[u8]) -> Result<[u8; 32]> {
-        let key_material = self.0.finish(peer_msg).map_err(|_| anyhow::anyhow!("SPAKE2 key exchange failed"))?;
+        let key_material = self
+            .0
+            .finish(peer_msg)
+            .map_err(|_| anyhow::anyhow!("SPAKE2 key exchange failed"))?;
         derive_key(&key_material)
     }
 }
@@ -101,10 +111,6 @@ fn counter_nonce(counter: u64) -> Nonce {
 }
 
 /// Encrypt `plaintext` with the session `key` and `counter`-derived nonce.
-///
-/// The returned bytes are ready to be sent as a raw message payload (no
-/// additional framing).  The nonce is **not** prepended; callers track the
-/// counter independently.
 pub fn encrypt(key: &[u8; 32], counter: u64, plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = counter_nonce(counter);
@@ -176,7 +182,7 @@ impl Envelope {
 }
 
 // ---------------------------------------------------------------------------
-// SHA-256 file hash
+// SHA-256 helpers
 // ---------------------------------------------------------------------------
 
 /// Return the lowercase hex SHA-256 digest of `data`.
@@ -185,6 +191,24 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update(data);
     format!("{:x}", hasher.finalize())
+}
+
+/// Compute the SHA-256 hash of a file by streaming, without loading it into memory.
+///
+/// Uses a 64 KiB read buffer so memory usage is O(1) regardless of file size.
+pub async fn sha256_file(path: &std::path::Path) -> Result<String> {
+    use sha2::Digest;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -258,5 +282,16 @@ mod tests {
         let env = Envelope::seal(&key, 5, &msg).unwrap();
         let got: crate::protocol::AppMsg = env.open(&key).unwrap();
         assert!(matches!(got, crate::protocol::AppMsg::Done));
+    }
+
+    #[tokio::test]
+    async fn sha256_file_matches_sha256_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.bin");
+        let content = b"the quick brown fox";
+        tokio::fs::write(&path, content).await.unwrap();
+        let file_digest = sha256_file(&path).await.unwrap();
+        let mem_digest = sha256_hex(content);
+        assert_eq!(file_digest, mem_digest);
     }
 }

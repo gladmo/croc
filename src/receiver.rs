@@ -12,10 +12,14 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use indicatif::{ProgressBar, ProgressStyle};
-use tokio::{fs, net::TcpStream};
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    net::TcpStream,
+};
 
 use crate::{
-    crypto::{sha256_hex, spake_receiver_start, Envelope},
+    crypto::{sha256_file, spake_receiver_start, Envelope},
     protocol::{read_json, write_json, AppMsg, JoinMsg, ReadyMsg},
     protocol::{read_msg, write_msg},
 };
@@ -141,37 +145,34 @@ async fn receive_file(
         .progress_chars("#>-"),
     );
 
-    let mut file_data: Vec<u8> = Vec::with_capacity(info.size as usize);
+    // Write received chunks directly to a temporary file inside output_dir so
+    // that the rename at the end is guaranteed to be an atomic same-filesystem
+    // operation and the whole file is never held in memory.
+    let temp_name = format!(".croc-{:016x}.tmp", rand::random::<u64>());
+    let temp_path = output_dir.join(&temp_name);
+    let mut temp_file = fs::File::create(&temp_path)
+        .await
+        .with_context(|| format!("cannot create temp file {}", temp_path.display()))?;
 
-    loop {
-        let env: Envelope = read_json(stream).await?;
-        let msg: AppMsg = env.open(key)?;
+    let result = receive_chunks(stream, key, &info, &mut temp_file, &pb).await;
 
-        match msg {
-            AppMsg::Chunk { data } => {
-                let chunk = B64.decode(&data).context("invalid base64 in chunk")?;
-                pb.inc(chunk.len() as u64);
-                file_data.extend_from_slice(&chunk);
-            }
-            AppMsg::Done => {
-                break;
-            }
-            AppMsg::Error { message } => {
-                pb.abandon();
-                bail!("sender error during transfer: {}", message);
-            }
-            other => {
-                pb.abandon();
-                bail!("unexpected message during file transfer: {:?}", other);
-            }
-        }
+    // Flush and close the temp file before any further processing.
+    let _ = temp_file.flush().await;
+    drop(temp_file);
+
+    if let Err(e) = result {
+        pb.abandon();
+        let _ = fs::remove_file(&temp_path).await;
+        return Err(e);
     }
 
     pb.finish();
 
-    // Verify integrity.
-    let actual_hash = sha256_hex(&file_data);
+    // Verify integrity by streaming the temp file through SHA-256.
+    // This avoids loading the file back into memory for hashing.
+    let actual_hash = sha256_file(&temp_path).await?;
     if actual_hash != info.hash {
+        let _ = fs::remove_file(&temp_path).await;
         bail!(
             "hash mismatch for '{}': expected {}, got {}",
             info.name,
@@ -187,14 +188,47 @@ async fn receive_file(
         .unwrap_or("received_file")
         .to_string();
 
-    // Write to disk, avoiding overwrites by appending a counter suffix.
+    // Pick a final path that doesn't collide with an existing file.
     let out_path = unique_path(output_dir, &safe_name).await;
-    fs::write(&out_path, &file_data)
+
+    // Rename temp → final (atomic on same filesystem).
+    fs::rename(&temp_path, &out_path)
         .await
-        .with_context(|| format!("failed to write {}", out_path.display()))?;
+        .with_context(|| format!("failed to move temp file to {}", out_path.display()))?;
 
     println!("Saved: {}", out_path.display());
     Ok(())
+}
+
+/// Read chunks from `stream` and write plaintext to `dest` until a per-file Done arrives.
+async fn receive_chunks(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    info: &crate::protocol::FileInfo,
+    dest: &mut fs::File,
+    pb: &ProgressBar,
+) -> Result<()> {
+    loop {
+        let env: Envelope = read_json(stream).await?;
+        let msg: AppMsg = env.open(key)?;
+
+        match msg {
+            AppMsg::Chunk { data } => {
+                let chunk = B64.decode(&data).context("invalid base64 in chunk")?;
+                dest.write_all(&chunk).await?;
+                pb.inc(chunk.len() as u64);
+            }
+            AppMsg::Done => {
+                return Ok(());
+            }
+            AppMsg::Error { message } => {
+                bail!("sender error during transfer of '{}': {}", info.name, message);
+            }
+            other => {
+                bail!("unexpected message during file transfer: {:?}", other);
+            }
+        }
+    }
 }
 
 /// Return a path inside `dir` that does not exist by appending `.1`, `.2`, … if needed.

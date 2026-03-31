@@ -21,13 +21,17 @@ use tokio::{
 };
 
 use crate::{
-    crypto::{sha256_hex, spake_sender_start, Envelope},
+    crypto::{sha256_file, spake_sender_start, Envelope},
     protocol::{read_json, write_json, AppMsg, FileInfo, JoinMsg, ReadyMsg},
     protocol::{read_msg, write_msg},
     words::generate_code,
 };
 
 /// Chunk size used when streaming a file (512 KiB).
+///
+/// Each chunk is base64-encoded before being placed in the encrypted JSON
+/// envelope, resulting in ~683 KiB on the wire per chunk.  Tuning this value
+/// trades off memory usage against the number of round-trips.
 const CHUNK_SIZE: usize = 512 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -132,17 +136,14 @@ async fn send_file(
         .unwrap_or("file")
         .to_string();
 
-    // Read the whole file to compute the hash.
-    // For very large files a streaming hash would be preferable, but reading
-    // into memory keeps the implementation simple and correct.
-    let mut file = File::open(path)
+    // Pass 1: stream the file to compute SHA-256 without buffering the whole
+    // file in memory.  Memory usage is O(CHUNK_SIZE) regardless of file size.
+    let file_hash = sha256_file(path)
         .await
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents).await?;
+        .with_context(|| format!("cannot hash {}", path.display()))?;
 
-    let file_size = contents.len() as u64;
-    let file_hash = sha256_hex(&contents);
+    // File size from metadata (avoids an extra stat syscall after hashing).
+    let file_size = tokio::fs::metadata(path).await?.len();
 
     println!(
         "Sending [{}/{}]: {} ({} bytes)",
@@ -161,7 +162,12 @@ async fn send_file(
     *seq += 1;
     write_json(stream, &env).await?;
 
-    // Stream file data in chunks with a progress bar.
+    // Pass 2: open file again and stream chunks with a progress bar.
+    // Each chunk is base64-encoded and encrypted independently.
+    let mut file = File::open(path)
+        .await
+        .with_context(|| format!("cannot open {}", path.display()))?;
+
     let pb = ProgressBar::new(file_size);
     pb.set_style(
         ProgressStyle::with_template(
@@ -171,13 +177,18 @@ async fn send_file(
         .progress_chars("#>-"),
     );
 
-    for chunk in contents.chunks(CHUNK_SIZE) {
-        let b64 = B64.encode(chunk);
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let b64 = B64.encode(&buf[..n]);
         let chunk_msg = AppMsg::Chunk { data: b64 };
         let env = Envelope::seal(key, *seq, &chunk_msg)?;
         *seq += 1;
         write_json(stream, &env).await?;
-        pb.inc(chunk.len() as u64);
+        pb.inc(n as u64);
     }
 
     pb.finish_with_message("sent");
