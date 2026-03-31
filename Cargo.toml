@@ -1,0 +1,31 @@
+[package]
+name = "croc"
+version = "0.1.0"
+edition = "2021"
+description = "Easily and securely send things from one computer to another"
+
+[lib]
+name = "croc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "croc"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chacha20poly1305 = "0.10"
+sha2 = { version = "0.10", features = ["std"] }
+rand = "0.8"
+anyhow = "1"
+indicatif = "0.17"
+spake2 = "0.4"
+base64 = "0.22"
+hkdf = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
